@@ -1,0 +1,199 @@
+From e4f437fafdf130cd2c680b12f33dd5440f6df405 Mon Sep 17 00:00:00 2001
+From: looncraz <looncraz@looncraz.net>
+Date: Sat, 19 Dec 2026 14:59:45 -0600
+Subject: [PATCH] Haiku: BDirectWindow commit and retrace outside lock
+
+Tell app_server when a direct frame is ready, then wait in BGLView.
+
+Keep the wait bounded so a missing retrace cannot stop drawing.
+
+Wait for display retrace outside the drawing lock, acquiring BScreen
+before commit to avoid timing race.
+---
+ .../targets/haiku-softpipe/SoftwareRenderer.cpp  | 16 +++++++++++-----
+ src/gallium/targets/haiku-softpipe/meson.build   | 13 ++++++++++---
+ src/hgl/GLView.cpp                               | 14 +++++++++++++-
+ src/hgl/meson.build                              | 12 +++++++++---
+ src/mesa/main/texcompress_s3tc.c                 |  8 ++++----
+ 5 files changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/src/gallium/targets/haiku-softpipe/SoftwareRenderer.cpp b/src/gallium/targets/haiku-softpipe/SoftwareRenderer.cpp
+index 6939e536dca..5192bd65aaf 100644
+--- a/src/gallium/targets/haiku-softpipe/SoftwareRenderer.cpp
++++ b/src/gallium/targets/haiku-softpipe/SoftwareRenderer.cpp
+@@ -244,15 +244,21 @@ SoftwareRenderer::Display(BBitmap *bitmap, BRect *updateRect)
+ 
+ 
+ void
+-SoftwareRenderer::SwapBuffers(bool vsync)
+-{
+-	BScreen screen(GLView()->Window());
++SoftwareRenderer::SwapBuffers(bool /*vsync*/)
++{	// vsync handled by BGLView
++
++	BDirectWindow* directWindow = dynamic_cast<BDirectWindow*>(GLView()->Window());
++
+ 	fContextObj->SwapBuffers(fContextID);
+ 	fContextObj->Validate(fWidth, fHeight);
+-	if (vsync)
+-		screen.WaitForRetrace();
++
++	// For composition or adaptive sync, app_server needs a notice of change when
++	// windows are drawing directly.
++	if (directWindow != NULL)
++		directWindow->Commit(GLView());
+ }
+ 
++
+ void
+ SoftwareRenderer::Draw(BRect updateRect)
+ {
+diff --git a/src/gallium/targets/haiku-softpipe/meson.build b/src/gallium/targets/haiku-softpipe/meson.build
+index 2495779c9cc..796f20be4bf 100644
+--- a/src/gallium/targets/haiku-softpipe/meson.build
++++ b/src/gallium/targets/haiku-softpipe/meson.build
+@@ -18,22 +18,29 @@
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
+ 
++haiku_libgcc = meson.get_external_property('haiku_libgcc', '')
++libswpipe_link_args = [ld_args_bsymbolic, ld_args_gc_sections]
++if haiku_libgcc != ''
++  libswpipe_link_args += [haiku_libgcc]
++endif
++
+ libswpipe = shared_library(
+   'swpipe',
+   files('SoftwareRenderer.cpp', 'GalliumContext.cpp'),
+   include_directories : [
+     inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_util, inc_haikugl, inc_gallium_drivers, inc_gallium_winsys,
+     include_directories('../../frontends/hgl'),
+-    include_directories('/boot/system/develop/headers/private')
++    include_directories(meson.get_external_property('haiku_private_headers', '/boot/system/develop/headers/private'))
+   ],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [ld_args_bsymbolic, ld_args_gc_sections],
++  link_args : libswpipe_link_args,
+   link_with : [
+     libglapi, libswhgl, libsthgl, libcompiler,
+     libmesa, libglsl, libgallium, libgl
+   ],
+   dependencies : [
+-    driver_swrast, cpp.find_library('be'), cpp.find_library('translation'),
++    driver_swrast, cpp.find_library('be'), cpp.find_library('game'),
++    cpp.find_library('translation'),
+     cpp.find_library('network'), dep_unwind, idep_mesautil, idep_nir,
+   ],
+   install : true,
+diff --git a/src/hgl/GLView.cpp b/src/hgl/GLView.cpp
+index 3462c885494..d6bad723d5e 100644
+--- a/src/hgl/GLView.cpp
++++ b/src/hgl/GLView.cpp
+@@ -17,7 +17,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <Debug.h>
+ #include <DirectWindow.h>
++#include <Screen.h>
+ #include "GLRenderer.h"
+ 
+ #include <private/interface/DirectWindowPrivate.h>
+@@ -102,9 +104,20 @@ void
+ BGLView::SwapBuffers(bool vSync)
+ {
+ 	if (fRenderer) {
++		BScreen screen(Window());
+ 		_LockDraw();
+ 		fRenderer->SwapBuffers(vSync);
+ 		_UnlockDraw();
++
++		// wait OUTSIDE of the drawing lock!
++		if (vSync) {
++			BDirectWindow* directWindow = dynamic_cast<BDirectWindow*>(Window());
++
++			if (directWindow != NULL)
++				directWindow->WaitForCommit(100000);
++			else
++				screen.WaitForRetrace(100000);
++		}
+ 	}
+ }
+ 
+@@ -632,4 +645,3 @@ glview_direct_info::~glview_direct_info()
+ {
+ 	free(direct_info);
+ }
+-
+diff --git a/src/hgl/meson.build b/src/hgl/meson.build
+index eeecbe03b9a..2a690e32734 100644
+--- a/src/hgl/meson.build
++++ b/src/hgl/meson.build
+@@ -18,18 +18,24 @@
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
+ 
++haiku_libgcc = meson.get_external_property('haiku_libgcc', '')
++libgl_link_args = [ld_args_bsymbolic, ld_args_gc_sections]
++if haiku_libgcc != ''
++  libgl_link_args += [haiku_libgcc]
++endif
++
+ libgl = shared_library(
+   'GL',
+   files(
+     'GLView.cpp', 'GLRenderer.cpp', 'GLRendererRoster.cpp',
+   ),
+-  link_args : [ld_args_bsymbolic, ld_args_gc_sections],
++  link_args : libgl_link_args,
+   include_directories : [
+     inc_src, inc_mapi, inc_mesa, inc_include, inc_glapi, inc_haikugl,
+-    include_directories('/system/develop/headers/private')
++    include_directories(meson.get_external_property('haiku_private_headers', '/system/develop/headers/private'))
+   ],
+   link_with : [libglapi_static, libglapi],
+-  dependencies : cpp.find_library('be'),
++  dependencies : [cpp.find_library('be'), cpp.find_library('game')],
+   version : '1.0.0',
+   install : true,
+ )
+diff --git a/src/mesa/main/texcompress_s3tc.c b/src/mesa/main/texcompress_s3tc.c
+index 06546a2a590..1f57e7e69af 100644
+--- a/src/mesa/main/texcompress_s3tc.c
++++ b/src/mesa/main/texcompress_s3tc.c
+@@ -58,7 +58,7 @@ _mesa_texstore_rgb_dxt1(TEXSTORE_PARAMS)
+    if (srcFormat != GL_RGB ||
+        srcType != GL_UNSIGNED_BYTE ||
+        ctx->_ImageTransferState ||
+-       ALIGN(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
++       align(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
+        srcPacking->SwapBytes) {
+       /* convert image to RGB/GLubyte */
+       GLubyte *tempImageSlices[1];
+@@ -110,7 +110,7 @@ _mesa_texstore_rgba_dxt1(TEXSTORE_PARAMS)
+    if (srcFormat != GL_RGBA ||
+        srcType != GL_UNSIGNED_BYTE ||
+        ctx->_ImageTransferState ||
+-       ALIGN(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
++       align(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
+        srcPacking->SwapBytes) {
+       /* convert image to RGBA/GLubyte */
+       GLubyte *tempImageSlices[1];
+@@ -166,7 +166,7 @@ _mesa_texstore_rgba_dxt3(TEXSTORE_PARAMS)
+    if (srcFormat != GL_RGBA ||
+        srcType != GL_UNSIGNED_BYTE ||
+        ctx->_ImageTransferState ||
+-       ALIGN(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
++       align(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
+        srcPacking->SwapBytes) {
+       /* convert image to RGBA/GLubyte */
+       GLubyte *tempImageSlices[1];
+@@ -221,7 +221,7 @@ _mesa_texstore_rgba_dxt5(TEXSTORE_PARAMS)
+    if (srcFormat != GL_RGBA ||
+        srcType != GL_UNSIGNED_BYTE ||
+        ctx->_ImageTransferState ||
+-       ALIGN(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
++       align(srcPacking->RowLength, srcPacking->Alignment) != srcWidth ||
+        srcPacking->SwapBytes) {
+       /* convert image to RGBA/GLubyte */
+       GLubyte *tempImageSlices[1];
